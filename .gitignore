@@ -31,7 +31,16 @@ yarn-error.*
 *.pem
 
 # local env files
+.env
 .env*.local
+
+# LexiScene local secrets, backups & sqlite files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*token*.json
+lexiscene-backups/
 
 # typescript
 *.tsbuildinfo
