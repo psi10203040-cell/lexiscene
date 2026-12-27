@@ -12,10 +12,10 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { SceneCardView } from '@/components/SceneCardView';
-import { WordFlashcardView } from '@/components/WordFlashcardView';
+import { WordFlashcardView, type FlashcardHandle } from '@/components/WordFlashcardView';
 import { useApp } from '@/context/AppContext';
 import { getDb } from '@/db/client';
-import { getSrsCard, upsertSrsCard } from '@/db/srsRepo';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import {
   getHydratedDailyPack,
   getLocalDateString,
@@ -36,7 +36,6 @@ import {
   generateSceneCardForBatch,
   regenerateSceneCardPart,
 } from '@/services/sceneGenerator';
-import { createInitialSrsRecord } from '@/srs/scheduler';
 import { COLORS, RADIUS } from '@/theme/tokens';
 
 type ViewMode = 'word' | 'scene_wait' | 'scene_view';
@@ -62,16 +61,19 @@ export default function DailyStudyScreen() {
   const [retryNonce, setRetryNonce] = useState(0);
   const [elapsedSec, setElapsedSec] = useState(0);
 
+  const flashcard = useRef<FlashcardHandle>(null);
+  const { busy, run } = useAsyncAction();
+  const waitingBatch = useRef<number | null>(null);
   const startedGenRef = useRef(false);
 
   useEffect(() => {
-    if (pack && pack.batches.length > 0 && pack.batches[0]?.activeWords.length > 0) return;
+    if (pack?.batches[batchIdx]?.activeWords[wordIdx]) return;
     if (bootError) return;
     const timer = setInterval(() => {
       setElapsedSec((s) => s + 1);
     }, 1000);
     return () => clearInterval(timer);
-  }, [pack, bootError]);
+  }, [pack, bootError, batchIdx, wordIdx]);
 
   const reloadPack = useCallback(async () => {
     const db = await getDb();
@@ -88,7 +90,8 @@ export default function DailyStudyScreen() {
       try {
         const db = await getDb();
         const existing = await getHydratedDailyPack(db, targetDate);
-        if (existing && existing.packStatus === 'ready' && existing.batches.length > 0) {
+        if (existing && existing.packStatus === 'ready' && existing.batches.length >= Math.ceil(existing.targetWordCount / 5) &&
+            existing.batches.every((b) => b.activeWords.length >= 5)) {
           setPack(existing);
           setStatusBanner(null);
           return;
@@ -113,36 +116,32 @@ export default function DailyStudyScreen() {
   const currentBatch = pack?.batches[batchIdx] ?? null;
   const currentWord = currentBatch?.activeWords[wordIdx] ?? null;
 
+  const totalBatches = Math.ceil((pack?.targetWordCount ?? 5) / 5);
+  const previewing = activeScene && activeScene.batchId !== currentBatch?.id;
+
   const triggerAsyncSceneGeneration = useCallback(
     async (targetBatchId: number, targetBatchIdx: number) => {
       if (!providerConfig) return;
-      const db = await getDb();
-      const bundle = createProviderBundle(providerConfig, credentials);
-
       try {
+        const db = await getDb();
+        const bundle = createProviderBundle(providerConfig, credentials);
         const created = await generateSceneCardForBatch(db, targetBatchId, bundle, (ev) => {
-          setSceneStatusMsg(ev.message);
+          if (waitingBatch.current === targetBatchId) setSceneStatusMsg(ev.message);
         });
+        if (created) {
+          if (waitingBatch.current === targetBatchId) {
+            setActiveScene(created);
+            setMode('scene_view');
+          } else {
+            setReadySceneToastBatchIdx(targetBatchIdx);
+          }
+        }
         await reloadPack();
         await refreshAll();
-
-        if (created) {
-          setMode((currMode) => {
-            if (currMode === 'scene_wait') {
-              setActiveScene(created);
-              return 'scene_view';
-            }
-            // User already jumped ahead to the next batch — show toast banner!
-            setReadySceneToastBatchIdx(targetBatchIdx);
-            return currMode;
-          });
-        }
       } catch (err) {
-        setSceneStatusMsg(
-          err instanceof Error
-            ? `오프라인 대기 큐에 저장됨 (${err.message})`
-            : '오프라인 대기 큐에 저장되었습니다.',
-        );
+        if (waitingBatch.current === targetBatchId) {
+          setSceneStatusMsg(err instanceof Error ? err.message : String(err));
+        }
       }
     },
     [providerConfig, credentials, reloadPack, refreshAll],
@@ -151,18 +150,13 @@ export default function DailyStudyScreen() {
   const handleNextWord = async () => {
     if (!currentBatch || !currentWord) return;
     const db = await getDb();
+    await flashcard.current?.saveMemory();
     await markWordLearnedAndUnlockMorphemes(db, currentWord.id, targetDate);
 
-    // Ensure initial SRS card exists
-    const existingSrs = await getSrsCard(db, currentWord.id);
-    if (!existingSrs) {
-      const initial = await createInitialSrsRecord(currentWord.id, new Date());
-      await upsertSrsCard(db, initial);
-    }
-
-    const isLastInBatch = wordIdx >= currentBatch.activeWords.length - 1;
+    // The first two words may be available before the rest of this batch.
+    const isLastInBatch = wordIdx >= Math.max(5, currentBatch.activeWords.length) - 1;
     if (!isLastInBatch) {
-      setWordIdx((i) => i + 1);
+      setWordIdx(wordIdx + 1);
       await reloadPack();
       return;
     }
@@ -175,14 +169,21 @@ export default function DailyStudyScreen() {
     }
 
     setSceneStatusMsg('5개 단어와 개인 경험을 엮어 장면 카드를 생성하고 있어요...');
+    waitingBatch.current = currentBatch.id;
     setMode('scene_wait');
     void triggerAsyncSceneGeneration(currentBatch.id, batchIdx);
   };
 
   const handleProceedNextBatchOrFinish = () => {
     if (!pack) return;
-    if (batchIdx + 1 < pack.batches.length) {
-      setBatchIdx((b) => b + 1);
+    if (previewing) {
+      setActiveScene(null);
+      setMode('word');
+      return;
+    }
+    waitingBatch.current = null;
+    if (batchIdx + 1 < totalBatches) {
+      setBatchIdx(batchIdx + 1);
       setWordIdx(0);
       setActiveScene(null);
       setMode('word');
@@ -267,11 +268,11 @@ export default function DailyStudyScreen() {
         </Pressable>
         <View style={{ flex: 1 }}>
           <Text style={styles.topEyebrow}>
-            배치 {batchIdx + 1}/{pack.batches.length} · {currentBatch.themeTitle}
+            {previewing ? '이전 장면 복습' : `배치 ${batchIdx + 1}/${totalBatches} · ${currentBatch.themeTitle}`}
           </Text>
           <Text style={styles.topTitle}>
             {mode === 'word'
-              ? `단어 ${wordIdx + 1} / ${currentBatch.activeWords.length}`
+              ? `단어 ${wordIdx + 1} / ${Math.max(5, currentBatch.activeWords.length)}`
               : mode === 'scene_wait'
                 ? '5단어 미니 어원 요약 · 장면 생성 중'
                 : '5단어 장면 카드'}
@@ -286,10 +287,11 @@ export default function DailyStudyScreen() {
         </View>
       )}
 
-      {readySceneToastBatchIdx !== null && (
+      {readySceneToastBatchIdx !== null && mode === 'word' && !busy && (
         <Pressable
           style={styles.toastBanner}
-          onPress={async () => {
+          onPress={() => run(async () => {
+            await flashcard.current?.saveMemory();
             const loaded = await reloadPack();
             const targetScene = loaded?.batches[readySceneToastBatchIdx]?.sceneCard ?? null;
             setReadySceneToastBatchIdx(null);
@@ -297,7 +299,7 @@ export default function DailyStudyScreen() {
               setActiveScene(targetScene);
               setMode('scene_view');
             }
-          }}
+          })}
         >
           <Ionicons name="sparkles" size={16} color="#FFFFFF" />
           <Text style={styles.toastText}>
@@ -310,11 +312,13 @@ export default function DailyStudyScreen() {
         {mode === 'word' && (
           <>
             <WordFlashcardView
+              ref={flashcard}
+              memoryEditable={!busy}
+              key={currentWord.id}
               word={currentWord}
               onSaveMemory={async (text) => {
                 const db = await getDb();
                 await saveWordMemory(db, currentWord.id, text);
-                await reloadPack();
               }}
               onRegenerateImage={async () => {
                 if (!providerConfig) return;
@@ -336,16 +340,16 @@ export default function DailyStudyScreen() {
             <View style={styles.bottomActions}>
               <Pressable
                 style={styles.skipBtn}
-                onPress={handleSkipKnownWord}
-                disabled={skipping}
+                onPress={() => run(handleSkipKnownWord)}
+                disabled={busy}
               >
                 <Text style={styles.skipBtnText}>
                   {skipping ? '교체 중...' : '이미 알고 있음 (교체)'}
                 </Text>
               </Pressable>
-              <Pressable style={styles.primaryBtn} onPress={handleNextWord}>
+              <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => run(handleNextWord)}>
                 <Text style={styles.primaryBtnText}>
-                  {wordIdx < currentBatch.activeWords.length - 1
+                  {wordIdx < Math.max(5, currentBatch.activeWords.length) - 1
                     ? '다음 단어'
                     : '장면 카드 만들기'}
                 </Text>
@@ -379,7 +383,7 @@ export default function DailyStudyScreen() {
 
             <Pressable style={styles.secondaryBtn} onPress={handleProceedNextBatchOrFinish}>
               <Text style={styles.secondaryBtnText}>
-                {batchIdx + 1 < pack.batches.length
+                {batchIdx + 1 < totalBatches
                   ? '기다리지 않고 다음 5단어 먼저 학습 (완성 시 알림)'
                   : '하루 어원 정리로 먼저 이동하기'}
               </Text>
@@ -391,21 +395,21 @@ export default function DailyStudyScreen() {
           <>
             <SceneCardView
               scene={activeScene}
-              themeTitle={currentBatch.themeTitle}
+              themeTitle={pack.batches.find((batch) => batch.id === activeScene.batchId)?.themeTitle}
               autoPlay
               onRegenerate={async (part) => {
                 if (!providerConfig) return;
                 const db = await getDb();
                 const bundle = createProviderBundle(providerConfig, credentials);
                 const updated = await regenerateSceneCardPart(db, activeScene.batchId, part, bundle);
-                if (updated) setActiveScene(updated);
+                if (updated) setActiveScene((scene) => scene?.id === activeScene.id ? updated : scene);
                 await reloadPack();
               }}
             />
 
             <Pressable style={styles.primaryBtn} onPress={handleProceedNextBatchOrFinish}>
               <Text style={styles.primaryBtnText}>
-                {batchIdx + 1 < pack.batches.length
+                {previewing ? '학습 중인 단어로 돌아가기' : batchIdx + 1 < totalBatches
                   ? '다음 5단어 배치 시작'
                   : '하루 어원 정리로 이동'}
               </Text>

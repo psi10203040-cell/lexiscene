@@ -77,32 +77,22 @@ export async function getSrsCard(
   return row ? mapSrsRow(row) : null;
 }
 
+const DUE_CARDS = `FROM srs_cards s JOIN word_cards w ON w.id = s.word_card_id
+  WHERE s.due_at <= ? AND w.status = 'active' AND w.learned_at IS NOT NULL`;
+
 export async function getDueReviewCards(
   db: SQLiteDatabase,
   nowIso: string,
   limit: number,
   excludeWordCardIds: number[] = [],
 ): Promise<SrsCardRecord[]> {
-  if (excludeWordCardIds.length > 0) {
-    const placeholders = excludeWordCardIds.map(() => '?').join(', ');
-    const rows = await db.getAllAsync<SrsCardRow>(
-      `SELECT * FROM srs_cards
-       WHERE due_at <= ? AND reps > 0 AND word_card_id NOT IN (${placeholders})
-       ORDER BY due_at ASC
-       LIMIT ?`,
-      nowIso,
-      ...excludeWordCardIds,
-      limit,
-    );
-    return rows.map(mapSrsRow);
-  }
-
+  const excluded = excludeWordCardIds.length
+    ? `AND s.word_card_id NOT IN (${excludeWordCardIds.map(() => '?').join(', ')})`
+    : '';
   const rows = await db.getAllAsync<SrsCardRow>(
-    `SELECT * FROM srs_cards
-     WHERE due_at <= ? AND reps > 0
-     ORDER BY due_at ASC
-     LIMIT ?`,
+    `SELECT s.* ${DUE_CARDS} ${excluded} ORDER BY s.due_at ASC LIMIT ?`,
     nowIso,
+    ...excludeWordCardIds,
     limit,
   );
   return rows.map(mapSrsRow);
@@ -110,7 +100,7 @@ export async function getDueReviewCards(
 
 export async function countDueReviewCards(db: SQLiteDatabase, nowIso: string): Promise<number> {
   const row = await db.getFirstAsync<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM srs_cards WHERE due_at <= ? AND reps > 0`,
+    `SELECT COUNT(*) AS count ${DUE_CARDS}`,
     nowIso,
   );
   return row?.count ?? 0;

@@ -4,6 +4,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 const AMBIENT_IDLE_VOLUME = 0.28;
 const AMBIENT_DUCKED_VOLUME = 0.12;
 
+// Expo Audio exposes mutable native player properties for these controls.
+function configurePlayers(
+  ambient: ReturnType<typeof useAudioPlayer>,
+  narration: ReturnType<typeof useAudioPlayer>,
+  muted: boolean,
+  speaking: boolean,
+) {
+  ambient.loop = true;
+  ambient.muted = muted;
+  narration.muted = muted;
+  ambient.volume = speaking ? AMBIENT_DUCKED_VOLUME : AMBIENT_IDLE_VOLUME;
+}
+
 export function useSceneAudio(params: {
   ttsUri: string | null;
   soundUri: string | null;
@@ -21,10 +34,7 @@ export function useSceneAudio(params: {
 
   // Configure ambient looping & dynamic audio ducking while TTS speaks
   useEffect(() => {
-    ambientPlayer.loop = true;
-    ambientPlayer.muted = muted;
-    ttsPlayer.muted = muted;
-    ambientPlayer.volume = ttsStatus.playing ? AMBIENT_DUCKED_VOLUME : AMBIENT_IDLE_VOLUME;
+    configurePlayers(ambientPlayer, ttsPlayer, muted, ttsStatus.playing);
   }, [ambientPlayer, ttsPlayer, muted, ttsStatus.playing]);
 
   // One-shot auto-play per unique scene asset pair (never re-triggers on status ticks)
@@ -68,15 +78,9 @@ export function useSceneAudio(params: {
   }, [ttsPlayer, ambientPlayer]);
 
   const toggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      if (next) {
-        ttsPlayer.pause();
-        ambientPlayer.pause();
-      }
-      return next;
-    });
-  }, [ttsPlayer, ambientPlayer]);
+    if (!muted) stopAll();
+    setMuted(!muted);
+  }, [muted, stopAll]);
 
   return useMemo(
     () => ({
@@ -125,12 +129,13 @@ export function useSingleAudioPlayer(uri: string | null) {
 
   return useMemo(
     () => ({
+      loaded: status.isLoaded && player.isLoaded,
       playing: status.playing,
       play,
       pause,
       stop,
       toggle,
     }),
-    [status.playing, play, pause, stop, toggle],
+    [status.isLoaded, player, status.playing, play, pause, stop, toggle],
   );
 }

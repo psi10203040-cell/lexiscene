@@ -30,7 +30,6 @@ import {
   fetchAvailableModels,
   getDefaultModelForImage,
   getDefaultModelForLLM,
-  getDefaultModelForTTS,
   IMAGE_MODEL_PRESETS,
   LLM_MODEL_PRESETS,
   mergeModelOptions,
@@ -50,7 +49,6 @@ import type {
   CefrLevel,
   ImageProviderId,
   LLMProviderId,
-  TTSProviderId,
 } from '@/types/domain';
 
 WebBrowser.maybeCompleteAuthSession();
@@ -73,6 +71,18 @@ const CEFR_LEVELS: CefrLevel[] = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 
 type TestTarget = 'llm' | 'image' | 'tts' | 'sound';
 
+// A refresh creates new config objects even when their values haven't changed.
+// Reset only the field whose persisted value actually changed.
+function useDraft(saved: string) {
+  const [source, setSource] = useState(saved);
+  const [draft, setDraft] = useState(saved);
+  if (source !== saved) {
+    setSource(saved);
+    setDraft(saved);
+  }
+  return [draft, setDraft] as const;
+}
+
 export default function SettingsScreen() {
   const {
     profile,
@@ -88,7 +98,7 @@ export default function SettingsScreen() {
     refreshAll,
   } = useApp();
 
-  const [backupFiles, setBackupFiles] = useState<Array<{ name: string; uri: string }>>([]);
+  const [backupFiles, setBackupFiles] = useState(listLocalBackupFiles);
   const [backupBusy, setBackupBusy] = useState(false);
   const [accountModels, setAccountModels] = useState<
     Record<'llm' | 'image' | 'tts', ModelOption[]>
@@ -98,57 +108,32 @@ export default function SettingsScreen() {
     tts: [],
   });
 
-  const [geminiApiKey, setGeminiApiKey] = useState(credentials.geminiApiKey);
-  const [openaiApiKey, setOpenaiApiKey] = useState(credentials.openaiApiKey);
-  const [anthropicApiKey, setAnthropicApiKey] = useState(credentials.anthropicApiKey);
-  const [cloudflareApiToken, setCloudflareApiToken] = useState(credentials.cloudflareApiToken);
-  const [freesoundApiKey, setFreesoundApiKey] = useState(credentials.freesoundApiKey);
+  const [geminiApiKey, setGeminiApiKey] = useDraft(credentials.geminiApiKey);
+  const [openaiApiKey, setOpenaiApiKey] = useDraft(credentials.openaiApiKey);
+  const [anthropicApiKey, setAnthropicApiKey] = useDraft(credentials.anthropicApiKey);
+  const [cloudflareApiToken, setCloudflareApiToken] = useDraft(credentials.cloudflareApiToken);
+  const [freesoundApiKey, setFreesoundApiKey] = useDraft(credentials.freesoundApiKey);
 
-  const [llmModel, setLlmModel] = useState(providerConfig?.llmModel ?? 'gpt-6.2-sol');
-  const [imageModel, setImageModel] = useState(
-    providerConfig?.imageModel ?? '@cf/black-forest-labs/flux-1-schnell',
+  const [llmModel, setLlmModel] = useDraft(providerConfig?.llmModel ?? 'gpt-6.2-sol');
+  const [imageModel, setImageModel] = useDraft(
+    providerConfig?.imageModel ?? '@cf/black-forest-labs/flux-1-schnell'
   );
-  const [ttsModel, setTtsModel] = useState(providerConfig?.ttsModel ?? 'gemini-3.8-flash-tts');
-  const [cloudflareAccountId, setCloudflareAccountId] = useState(
-    providerConfig?.cloudflareAccountId ?? '',
+  const [ttsModel, setTtsModel] = useDraft(providerConfig?.ttsModel ?? 'gemini-3.8-flash-tts');
+  const [cloudflareAccountId, setCloudflareAccountId] = useDraft(
+    providerConfig?.cloudflareAccountId ?? ''
   );
-  const [oauthClientId, setOauthClientId] = useState(providerConfig?.googleOAuthClientId ?? '');
-  const [openaiOAuthClientId, setOpenaiOAuthClientId] = useState(
-    providerConfig?.openaiOAuthClientId ?? '',
+  const [oauthClientId, setOauthClientId] = useDraft(providerConfig?.googleOAuthClientId ?? '');
+  const [openaiOAuthClientId, setOpenaiOAuthClientId] = useDraft(
+    providerConfig?.openaiOAuthClientId ?? ''
   );
   const [chatGptTokenPaste, setChatGptTokenPaste] = useState('');
   const [tokenGuideOpen, setTokenGuideOpen] = useState(false);
-  const [goalText, setGoalText] = useState(profile?.goalText ?? '');
+  const [goalText, setGoalText] = useDraft(profile?.goalText ?? '');
 
   const [testing, setTesting] = useState<TestTarget | null>(null);
   const [testResults, setTestResults] = useState<Partial<Record<TestTarget, ConnectionTestResult>>>(
     {},
   );
-
-  useEffect(() => {
-    setGeminiApiKey(credentials.geminiApiKey);
-    setOpenaiApiKey(credentials.openaiApiKey);
-    setAnthropicApiKey(credentials.anthropicApiKey);
-    setCloudflareApiToken(credentials.cloudflareApiToken);
-    setFreesoundApiKey(credentials.freesoundApiKey);
-  }, [credentials]);
-
-  useEffect(() => {
-    if (!providerConfig) return;
-    setLlmModel(providerConfig.llmModel);
-    setImageModel(providerConfig.imageModel);
-    setTtsModel(providerConfig.ttsModel);
-    setCloudflareAccountId(providerConfig.cloudflareAccountId);
-    setOauthClientId(providerConfig.googleOAuthClientId);
-    setOpenaiOAuthClientId(providerConfig.openaiOAuthClientId);
-  }, [providerConfig]);
-
-  useEffect(() => {
-    if (profile) {
-      setGoalText(profile.goalText);
-    }
-    setBackupFiles(listLocalBackupFiles());
-  }, [profile]);
 
   const redirectUri = AuthSession.makeRedirectUri({ scheme: 'lexiscene', path: 'oauth' });
   const openaiRedirectUri = AuthSession.makeRedirectUri({
@@ -606,7 +591,7 @@ export default function SettingsScreen() {
         </View>
         <Text style={styles.helper}>
           PC에서 1회 로그인해 발급받은 JSON 토큰을 붙여넣으면 Expo Go에서도 즉시 ChatGPT
-          구독(GPT-6)을 사용할 수 있습니다. 처음이라면 위 '발급·연동 가이드'를 눌러보세요.
+          구독(GPT-6)을 사용할 수 있습니다. 처음이라면 위 ‘발급·연동 가이드’를 눌러보세요.
         </Text>
         {openaiOAuthConnected && (
           <Text

@@ -1,3 +1,4 @@
+import { inTransaction } from './transaction';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type {
   DailyPack,
@@ -80,7 +81,7 @@ export async function getDashboardCounts(db: SQLiteDatabase): Promise<DashboardC
       `SELECT COUNT(*) AS count FROM scene_cards WHERE generation_status = 'ready'`,
     ),
     db.getFirstAsync<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM pending_jobs WHERE status IN ('queued', 'running')`,
+      `SELECT COUNT(*) AS count FROM pending_jobs WHERE status IN ('queued', 'failed') AND attempts < 3`,
     ),
   ]);
 
@@ -262,7 +263,7 @@ export async function appendGeneratedWordsToBatch(
   const now = new Date().toISOString();
   const insertedIds: number[] = [];
 
-  await db.withTransactionAsync(async () => {
+  await inTransaction(db, async () => {
     for (let i = 0; i < params.words.length; i += 1) {
       const w = params.words[i];
       const wordRes = await db.runAsync(
@@ -336,7 +337,7 @@ export async function saveGeneratedThemeBatch(
   const now = new Date().toISOString();
   let batchId = 0;
 
-  await db.withTransactionAsync(async () => {
+  await inTransaction(db, async () => {
     const batchRes = await db.runAsync(
       `INSERT INTO theme_batches (pack_id, batch_index, theme_title, theme_description, created_at)
        VALUES (?, ?, ?, ?, ?)`,
@@ -718,32 +719,25 @@ export async function skipWordAsKnownAndPromoteBuffer(
   db: SQLiteDatabase,
   wordCardId: number,
 ): Promise<HydratedWordCard | null> {
-  const target = await db.getFirstAsync<{ id: number; batch_id: number; sort_order: number }>(
-    'SELECT id, batch_id, sort_order FROM word_cards WHERE id = ?',
-    wordCardId,
-  );
-  if (!target) return null;
+  const promotedId = await inTransaction(db, async () => {
+    const replacement = await db.getFirstAsync<{ id: number; sort_order: number }>(
+      `SELECT buffer.id, target.sort_order FROM word_cards target
+       JOIN word_cards buffer ON buffer.batch_id = target.batch_id
+       WHERE target.id = ? AND target.status = 'active' AND buffer.status = 'buffer'
+       ORDER BY buffer.sort_order LIMIT 1`,
+      wordCardId,
+    );
+    if (!replacement) return null;
 
-  const nextBuffer = await db.getFirstAsync<{ id: number }>(
-    `SELECT id FROM word_cards
-     WHERE batch_id = ? AND status = 'buffer'
-     ORDER BY sort_order ASC
-     LIMIT 1`,
-    target.batch_id,
-  );
-
-  await db.withTransactionAsync(async () => {
     await db.runAsync(`UPDATE word_cards SET status = 'skipped_known' WHERE id = ?`, wordCardId);
-    if (nextBuffer) {
-      await db.runAsync(
-        `UPDATE word_cards SET status = 'active', sort_order = ? WHERE id = ?`,
-        target.sort_order,
-        nextBuffer.id,
-      );
-    }
+    await db.runAsync(
+      `UPDATE word_cards SET status = 'active', sort_order = ? WHERE id = ?`,
+      replacement.sort_order,
+      replacement.id,
+    );
+    return replacement.id;
   });
-
-  return nextBuffer ? getHydratedWordCardById(db, nextBuffer.id) : null;
+  return promotedId === null ? null : getHydratedWordCardById(db, promotedId);
 }
 
 export async function markWordLearnedAndUnlockMorphemes(
@@ -752,11 +746,18 @@ export async function markWordLearnedAndUnlockMorphemes(
   targetDate: string,
 ): Promise<void> {
   const now = new Date().toISOString();
-  await db.withTransactionAsync(async () => {
+  await inTransaction(db, async () => {
     await db.runAsync(
       `UPDATE word_cards SET learned_at = COALESCE(learned_at, ?) WHERE id = ?`,
       now,
       wordCardId,
+    );
+
+    // New FSRS cards use the zero-valued defaults. Never reset a reviewed card.
+    await db.runAsync(
+      `INSERT INTO srs_cards (word_card_id, due_at, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(word_card_id) DO NOTHING`,
+      wordCardId, now, now,
     );
 
     const morphemeRows = await db.getAllAsync<{ morpheme_id: number }>(
@@ -913,7 +914,7 @@ export async function upsertSceneCard(
   const now = new Date().toISOString();
   let sceneCardId = 0;
 
-  await db.withTransactionAsync(async () => {
+  await inTransaction(db, async () => {
     const existing = await db.getFirstAsync<{ id: number; version: number }>(
       'SELECT id, version FROM scene_cards WHERE batch_id = ?',
       params.batchId,
@@ -1107,28 +1108,18 @@ export async function enqueuePendingJob(
   db: SQLiteDatabase,
   jobType: PendingJobType,
   payload: Record<string, unknown>,
-): Promise<PendingJob> {
+): Promise<void> {
   const now = new Date().toISOString();
   const payloadJson = JSON.stringify(payload);
-  const result = await db.runAsync(
+  await db.runAsync(
     `INSERT INTO pending_jobs (job_type, payload_json, status, attempts, last_error, created_at, updated_at)
-     VALUES (?, ?, 'queued', 0, NULL, ?, ?)`,
-    jobType,
-    payloadJson,
-    now,
-    now,
+     SELECT ?, ?, 'queued', 0, NULL, ?, ?
+     WHERE NOT EXISTS (
+       SELECT 1 FROM pending_jobs WHERE job_type = ? AND payload_json = ?
+       AND (status = 'running' OR (status IN ('queued', 'failed') AND attempts < 3))
+     )`,
+    jobType, payloadJson, now, now, jobType, payloadJson,
   );
-
-  return {
-    id: result.lastInsertRowId,
-    jobType,
-    payloadJson,
-    status: 'queued',
-    attempts: 0,
-    lastError: null,
-    createdAt: now,
-    updatedAt: now,
-  };
 }
 
 export async function listQueuedPendingJobs(db: SQLiteDatabase): Promise<PendingJob[]> {
@@ -1155,6 +1146,15 @@ export async function listQueuedPendingJobs(db: SQLiteDatabase): Promise<Pending
   }));
 }
 
+export async function claimPendingJob(db: SQLiteDatabase, jobId: number): Promise<boolean> {
+  const result = await db.runAsync(
+    `UPDATE pending_jobs SET status = 'running', attempts = attempts + 1, updated_at = ?
+     WHERE id = ? AND status IN ('queued', 'failed') AND attempts < 3`,
+    new Date().toISOString(), jobId,
+  );
+  return result.changes === 1;
+}
+
 export async function updatePendingJob(
   db: SQLiteDatabase,
   jobId: number,
@@ -1164,11 +1164,9 @@ export async function updatePendingJob(
   await db.runAsync(
     `UPDATE pending_jobs
      SET status = ?,
-         attempts = attempts + CASE WHEN ? IN ('running', 'failed') THEN 1 ELSE 0 END,
          last_error = ?,
          updated_at = ?
      WHERE id = ?`,
-    status,
     status,
     lastError,
     new Date().toISOString(),

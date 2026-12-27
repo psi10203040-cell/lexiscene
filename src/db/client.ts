@@ -22,6 +22,9 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     currentVersion = migration.version;
   }
 
+  // A terminated app cannot have any workers left on this connection.
+  await db.runAsync("UPDATE pending_jobs SET status = 'failed' WHERE status = 'running'");
+
   // Ensure default singleton rows exist for profile & provider config
   const now = new Date().toISOString();
   await db.runAsync(
@@ -30,7 +33,8 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
     now,
   );
   await db.runAsync(
-    `INSERT OR IGNORE INTO provider_configs (id, updated_at) VALUES (1, ?)`,
+    `INSERT OR IGNORE INTO provider_configs (id, image_provider, image_model, updated_at)
+     VALUES (1, 'cloudflare_image', '@cf/black-forest-labs/flux-1-schnell', ?)`,
     now,
   );
 }

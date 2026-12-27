@@ -12,8 +12,9 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { SceneCardView } from '@/components/SceneCardView';
-import { WordFlashcardView } from '@/components/WordFlashcardView';
+import { WordFlashcardView, type FlashcardHandle } from '@/components/WordFlashcardView';
 import { useApp } from '@/context/AppContext';
+import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { getDb } from '@/db/client';
 import {
   getLocalDateString,
@@ -52,7 +53,10 @@ export default function QuizSessionScreen() {
   const [replayScenes, setReplayScenes] = useState<HydratedSceneCard[]>([]);
   const [replayIdx, setReplayIdx] = useState(0);
 
-  const questionShownAtRef = useRef<number>(Date.now());
+  const questionShownAtRef = useRef(0);
+  const flashcard = useRef<FlashcardHandle>(null);
+  const { busy, run } = useAsyncAction();
+  const [loadError, setLoadError] = useState<string | null>(null);
   const initializedRef = useRef(false);
 
   useEffect(() => {
@@ -75,7 +79,7 @@ export default function QuizSessionScreen() {
       setTodaySceneCards(prepared.todaySceneCards);
       questionShownAtRef.current = Date.now();
       setPhase(prepared.questions.length > 0 ? 'question' : 'done');
-    })();
+    })().catch((error) => setLoadError(error instanceof Error ? error.message : String(error)));
   }, [profile, providerConfig, credentials, readiness.llmReady, targetDate]);
 
   const currentQuestion = questions[currentIdx] ?? null;
@@ -110,8 +114,9 @@ export default function QuizSessionScreen() {
   };
 
   const handleNextQuestion = async () => {
+    await flashcard.current?.saveMemory();
     if (currentIdx + 1 < questions.length) {
-      setCurrentIdx((i) => i + 1);
+      setCurrentIdx(currentIdx + 1);
       setAnswerText('');
       setUsedHint(false);
       setCurrentOutcome(null);
@@ -137,6 +142,19 @@ export default function QuizSessionScreen() {
       setPhase('done');
     }
   };
+
+  if (loadError) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <View style={styles.center}>
+          <Text selectable style={styles.doneSubtitle}>{loadError}</Text>
+          <Pressable style={styles.primaryBtn} onPress={() => router.back()}>
+            <Text style={styles.primaryBtnText}>돌아가기</Text>
+          </Pressable>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   if (phase === 'loading') {
     return (
@@ -190,7 +208,7 @@ export default function QuizSessionScreen() {
             style={styles.primaryBtn}
             onPress={() => {
               if (replayIdx + 1 < replayScenes.length) {
-                setReplayIdx((i) => i + 1);
+                setReplayIdx(replayIdx + 1);
               } else {
                 setPhase('done');
               }
@@ -258,23 +276,24 @@ export default function QuizSessionScreen() {
               autoCapitalize="none"
               autoCorrect={false}
               returnKeyType="done"
-              onSubmitEditing={() => handleSubmit(false)}
+              editable={!busy}
+              onSubmitEditing={() => run(() => handleSubmit(false))}
             />
 
             <View style={styles.actionRow}>
               <Pressable
                 style={styles.secondaryBtn}
                 onPress={() => setUsedHint(true)}
-                disabled={usedHint}
+                disabled={usedHint || busy}
               >
                 <Text style={styles.secondaryBtnText}>첫 글자 힌트</Text>
               </Pressable>
-              <Pressable style={styles.secondaryBtn} onPress={() => handleSubmit(true)}>
+              <Pressable style={styles.secondaryBtn} disabled={busy} onPress={() => run(() => handleSubmit(true))}>
                 <Text style={styles.secondaryBtnText}>모르겠어요</Text>
               </Pressable>
             </View>
 
-            <Pressable style={styles.primaryBtn} onPress={() => handleSubmit(false)}>
+            <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => run(() => handleSubmit(false))}>
               <Text style={styles.primaryBtnText}>정답 확인</Text>
             </Pressable>
           </View>
@@ -300,18 +319,21 @@ export default function QuizSessionScreen() {
               </Text>
 
               {currentOutcome.isCorrect && currentOutcome.manualOverrideRating !== 1 && (
-                <Pressable style={styles.overrideBtn} onPress={handleManualAgain}>
+                <Pressable style={styles.overrideBtn} disabled={busy} onPress={() => run(handleManualAgain)}>
                   <Text style={styles.overrideBtnText}>
-                    아슬아슬했어요 — '다시 볼래요(어려움)'로 보정
+                    아슬아슬했어요 — ‘다시 볼래요(어려움)’로 보정
                   </Text>
                 </Pressable>
               )}
               {currentOutcome.manualOverrideRating === 1 && (
-                <Text style={styles.overrideDone}>'다시 보기'로 수동 보정되었습니다.</Text>
+                <Text style={styles.overrideDone}>‘다시 보기’로 수동 보정되었습니다.</Text>
               )}
             </View>
 
             <WordFlashcardView
+              ref={flashcard}
+              memoryEditable={!busy}
+              key={currentQuestion.word.id}
               word={currentQuestion.word}
               onSaveMemory={async (text) => {
                 const db = await getDb();
@@ -319,7 +341,7 @@ export default function QuizSessionScreen() {
               }}
             />
 
-            <Pressable style={styles.primaryBtn} onPress={handleNextQuestion}>
+            <Pressable style={styles.primaryBtn} disabled={busy} onPress={() => run(handleNextQuestion)}>
               <Text style={styles.primaryBtnText}>
                 {currentIdx + 1 < questions.length
                   ? '다음 문제'

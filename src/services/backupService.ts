@@ -1,4 +1,5 @@
 import { Directory, File, Paths } from 'expo-file-system';
+import { inTransaction } from '@/db/transaction';
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 export interface LexiSceneBackupPayload {
@@ -23,6 +24,7 @@ const BACKUP_TABLES = [
   'srs_cards',
   'quiz_sessions',
   'quiz_attempts',
+  'pending_jobs',
 ] as const;
 
 export async function serializeDatabaseBackup(
@@ -30,10 +32,11 @@ export async function serializeDatabaseBackup(
 ): Promise<LexiSceneBackupPayload> {
   const tables: Record<string, Array<Record<string, unknown>>> = {};
 
-  for (const table of BACKUP_TABLES) {
-    const rows = await db.getAllAsync<Record<string, unknown>>(`SELECT * FROM ${table}`);
-    tables[table] = rows;
-  }
+  await inTransaction(db, async () => {
+    for (const table of BACKUP_TABLES) {
+      tables[table] = await db.getAllAsync<Record<string, unknown>>(`SELECT * FROM ${table}`);
+    }
+  });
 
   return {
     schemaVersion: 1,
@@ -64,38 +67,46 @@ export async function restoreDatabaseBackup(
   db: SQLiteDatabase,
   payload: LexiSceneBackupPayload,
 ): Promise<number> {
-  if (payload.schemaVersion !== 1 || !payload.tables) {
+  if (payload?.schemaVersion !== 1 || !payload.tables) {
     throw new Error('지원하지 않는 백업 파일 형식입니다.');
   }
 
-  let restoredRows = 0;
-  await db.execAsync('PRAGMA foreign_keys = OFF;');
-  try {
-    await db.withTransactionAsync(async () => {
-      for (const table of [...BACKUP_TABLES].reverse()) {
-        await db.execAsync(`DELETE FROM ${table};`);
-      }
-
-      for (const table of BACKUP_TABLES) {
-        const rows = payload.tables[table] ?? [];
-        for (const row of rows) {
-          const cols = Object.keys(row);
-          if (cols.length === 0) continue;
-          const placeholders = cols.map(() => '?').join(', ');
-          const values = cols.map((c) => row[c] as string | number | null);
-          await db.runAsync(
-            `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${placeholders})`,
-            ...values,
-          );
-          restoredRows += 1;
-        }
-      }
-    });
-  } finally {
-    await db.execAsync('PRAGMA foreign_keys = ON;');
+  // Older v1 exports omitted the retry queue. Never replay jobs belonging
+  // to the database being replaced against the restored batch IDs.
+  const tables = { pending_jobs: [], ...payload.tables } as LexiSceneBackupPayload['tables'];
+  if (BACKUP_TABLES.some((table) => !Array.isArray(tables[table])) ||
+      tables.learning_profile.length !== 1 || tables.provider_configs.length !== 1) {
+    throw new Error('백업에 필수 데이터가 누락되어 복원을 중단했습니다.');
   }
 
-  return restoredRows;
+  return inTransaction(db, async () => {
+    let restoredRows = 0;
+    // Child rows are deleted first and restored last, with foreign keys enabled.
+    for (const table of [...BACKUP_TABLES].reverse()) {
+      await db.execAsync(`DELETE FROM ${table};`);
+    }
+    for (const table of BACKUP_TABLES) {
+      const info = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table})`);
+      const columns = info.map((field) => field.name);
+      const placeholders = columns.map(() => '?').join(', ');
+      const insert = `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})`;
+      for (const row of tables[table]) {
+        if (!row || Object.keys(row).length !== columns.length) {
+          throw new Error(`백업의 ${table} 데이터 형식이 잘못되었습니다.`);
+        }
+        const values = columns.map((column) => {
+          const value = row[column];
+          if (value === null || typeof value === 'string' ||
+              (typeof value === 'number' && Number.isFinite(value))) return value;
+          throw new Error(`백업의 ${table}.${column} 값이 잘못되었습니다.`);
+        });
+        await db.runAsync(insert, ...values);
+        restoredRows++;
+      }
+    }
+    await db.runAsync("UPDATE pending_jobs SET status = 'failed' WHERE status = 'running'");
+    return restoredRows;
+  });
 }
 
 export function listLocalBackupFiles(): Array<{ name: string; uri: string }> {

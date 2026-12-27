@@ -1,3 +1,5 @@
+import { inTransaction } from '@/db/transaction';
+import type { SrsCardRecord } from '@/types/domain';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import {
   completeQuizSession,
@@ -35,6 +37,8 @@ export interface QuizQuestionItem {
 
 export interface QuizOutcomeEntry {
   attemptId: number;
+  beforeReview: SrsCardRecord;
+  reviewedAt: string;
   wordCardId: number;
   isReviewWord: boolean;
   isCorrect: boolean;
@@ -196,39 +200,43 @@ export async function submitQuizAnswer(params: {
     responseMs,
   });
 
-  const existingSrs =
-    (await getSrsCard(db, question.word.id)) ??
-    (await createInitialSrsRecord(question.word.id, now));
-  const scheduled = await scheduleReview(existingSrs, grade.inferredRating, now);
-  await upsertSrsCard(db, scheduled.nextRecord);
+  return inTransaction(db, async () => {
+    const existingSrs =
+      (await getSrsCard(db, question.word.id)) ??
+      (await createInitialSrsRecord(question.word.id, now));
+    const scheduled = await scheduleReview(existingSrs, grade.inferredRating, now);
+    await upsertSrsCard(db, scheduled.nextRecord);
 
-  const attemptId = await recordQuizAttempt(db, {
-    sessionId,
-    wordCardId: question.word.id,
-    isReviewWord: question.isReviewWord,
-    promptSentence: question.promptSentence,
-    translationHint: question.translationHint,
-    expectedForms: question.expectedForms,
-    userAnswer,
-    isCorrect: grade.isCorrect,
-    matchKind: grade.matchKind,
-    usedHint,
-    inferredRating: grade.inferredRating,
-    manualOverrideRating: null,
-    responseMs,
+    const attemptId = await recordQuizAttempt(db, {
+      sessionId,
+      wordCardId: question.word.id,
+      isReviewWord: question.isReviewWord,
+      promptSentence: question.promptSentence,
+      translationHint: question.translationHint,
+      expectedForms: question.expectedForms,
+      userAnswer,
+      isCorrect: grade.isCorrect,
+      matchKind: grade.matchKind,
+      usedHint,
+      inferredRating: grade.inferredRating,
+      manualOverrideRating: null,
+      responseMs,
+    });
+
+    return {
+      attemptId,
+      beforeReview: existingSrs,
+      reviewedAt: now.toISOString(),
+      wordCardId: question.word.id,
+      isReviewWord: question.isReviewWord,
+      isCorrect: grade.isCorrect,
+      inferredRating: grade.inferredRating,
+      manualOverrideRating: null,
+      grade,
+      nextDueAt: scheduled.nextDueAt,
+      scheduledDays: scheduled.scheduledDays,
+    };
   });
-
-  return {
-    attemptId,
-    wordCardId: question.word.id,
-    isReviewWord: question.isReviewWord,
-    isCorrect: grade.isCorrect,
-    inferredRating: grade.inferredRating,
-    manualOverrideRating: null,
-    grade,
-    nextDueAt: scheduled.nextDueAt,
-    scheduledDays: scheduled.scheduledDays,
-  };
 }
 
 export async function applyManualAgainOverride(params: {
@@ -236,13 +244,16 @@ export async function applyManualAgainOverride(params: {
   outcome: QuizOutcomeEntry;
 }): Promise<QuizOutcomeEntry> {
   const { db, outcome } = params;
-  const now = new Date();
-  const currentSrs =
-    (await getSrsCard(db, outcome.wordCardId)) ??
-    (await createInitialSrsRecord(outcome.wordCardId, now));
-  const rescheduled = await scheduleReview(currentSrs, 1, now);
-  await upsertSrsCard(db, rescheduled.nextRecord);
-  await updateQuizAttemptManualOverride(db, outcome.attemptId, 1);
+  if (outcome.manualOverrideRating === 1) return outcome;
+  const rescheduled = await scheduleReview(outcome.beforeReview, 1, new Date(outcome.reviewedAt));
+  await inTransaction(db, async () => {
+    const current = await getSrsCard(db, outcome.wordCardId);
+    if (current?.updatedAt !== outcome.reviewedAt) {
+      throw new Error('이미 다른 복습 결과가 저장되었습니다.');
+    }
+    await upsertSrsCard(db, rescheduled.nextRecord);
+    await updateQuizAttemptManualOverride(db, outcome.attemptId, 1);
+  });
 
   return {
     ...outcome,

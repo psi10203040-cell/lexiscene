@@ -13,6 +13,7 @@ import {
   updateExampleTtsAsset,
   updateWordMedia,
   type HydratedDailyPack,
+  type HydratedThemeBatch,
   type HydratedWordCard,
 } from '@/db/vocabRepo';
 import type { ActiveProviderBundle } from '@/providers/registry';
@@ -125,7 +126,12 @@ export async function ensureWordMedia(
       );
     }
 
-    await Promise.all(tasks);
+    const results = await Promise.allSettled(tasks);
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) {
+      await updateWordMedia(db, word.id, { imageAssetId, ttsAssetId });
+      throw failed.reason;
+    }
     await updateWordMedia(db, word.id, {
       imageAssetId,
       ttsAssetId,
@@ -210,6 +216,7 @@ async function generateSingleBatchProgressively(params: {
   bundle: ActiveProviderBundle;
   targetDate: string;
   existingThemeTitles: string[];
+  existingBatch?: HydratedThemeBatch;
   emitEarlyReady: boolean;
   onProgress?: (event: PackProgressEvent) => void;
 }): Promise<HydratedDailyPack> {
@@ -235,72 +242,77 @@ async function generateSingleBatchProgressively(params: {
   });
 
   // Step 1: Tiny fast call (~150 tokens, ~2s) for theme + 5 active + 2 buffer lemmas
+  const existing = params.existingBatch;
   const planPrompts = buildThemePlanPrompts({
     profile,
     excludedLemmas,
     batchIndex,
     totalBatches,
-    existingThemeTitles,
+    existingThemeTitles: existingThemeTitles.filter((title) => title !== existing?.themeTitle),
   });
   const plan = await bundle.llm.generateStructured({
     systemInstruction: planPrompts.systemInstruction,
-    prompt: planPrompts.prompt,
+    prompt: existing
+      ? `${planPrompts.prompt}\nContinue this existing theme: ${existing.themeTitle} — ${existing.themeDescription}. Choose additional words.`
+      : planPrompts.prompt,
     jsonSchema: THEME_PLAN_JSON_SCHEMA,
     schema: ThemePlanSchema,
     temperature: 0.6,
   });
 
-  existingThemeTitles.push(plan.themeTitle);
-
-  const batchId = await createOrGetThemeBatchHeader(db, {
-    packId,
-    batchIndex,
-    themeTitle: plan.themeTitle,
-    themeDescription: plan.themeDescription,
+  const themeTitle = existing?.themeTitle ?? plan.themeTitle;
+  const themeDescription = existing?.themeDescription ?? plan.themeDescription;
+  if (!existing) existingThemeTitles.push(themeTitle);
+  const batchId = existing?.id ?? await createOrGetThemeBatchHeader(db, {
+    packId, batchIndex, themeTitle, themeDescription,
   });
 
-  // Step 2: Generate first 2 words (~700 tokens, ~3s) so learner starts immediately!
-  const firstLemmas = plan.activeLemmas.slice(0, 2);
-  const restLemmas = plan.activeLemmas.slice(2);
+  // A retry can follow a committed first chunk. Keep its IDs, memos and order.
+  const saved = existing?.activeWords ?? [];
+  const seen = new Set(saved.map((word) => word.lemma.toLowerCase()));
+  const remaining = plan.activeLemmas.filter((lemma) => {
+    const key = lemma.trim().toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 5 - saved.length);
+  if (saved.length + remaining.length !== 5) {
+    throw new Error('서로 다른 단어 5개를 받지 못했습니다. 다시 시도해 주세요.');
+  }
 
-  if (firstLemmas.length > 0) {
-    onProgress?.({
-      stage: 'text',
-      message: `테마 "${plan.themeTitle}" — 1~2번 단어 어원·예문 생성 중...`,
-      pack: await getHydratedDailyPack(db, targetDate),
+  async function appendChunk(lemmas: string[], startSortOrder: number) {
+    if (lemmas.length === 0) return;
+    const prompts = buildWordDetailsChunkPrompts({
+      profile, themeTitle, themeDescription, lemmas,
     });
-
-    const chunk1Prompts = buildWordDetailsChunkPrompts({
-      profile,
-      themeTitle: plan.themeTitle,
-      themeDescription: plan.themeDescription,
-      lemmas: firstLemmas,
-    });
-    const chunk1 = await bundle.llm.generateStructured({
-      systemInstruction: chunk1Prompts.systemInstruction,
-      prompt: chunk1Prompts.prompt,
+    const chunk = await bundle.llm.generateStructured({
+      ...prompts,
       jsonSchema: WORD_DETAILS_CHUNK_JSON_SCHEMA,
       schema: WordDetailsChunkSchema,
       temperature: 0.5,
     });
-
+    if (chunk.words.length !== lemmas.length ||
+        chunk.words.some((word, i) => word.lemma.trim().toLowerCase() !== lemmas[i].toLowerCase())) {
+      throw new Error('요청한 단어와 생성된 카드가 일치하지 않습니다. 다시 시도해 주세요.');
+    }
     await appendGeneratedWordsToBatch(db, {
-      batchId,
-      languageCode: profile.languageCode,
-      words: chunk1.words,
-      status: 'active',
-      startSortOrder: 0,
+      batchId, languageCode: profile.languageCode, words: chunk.words, status: 'active', startSortOrder,
     });
   }
+
+  const firstCount = Math.max(0, 2 - saved.length);
+  await appendChunk(remaining.slice(0, firstCount), saved.length);
 
   await updateDailyPackStatus(db, packId, 'partial');
   let hydrated = await getHydratedDailyPack(db, targetDate);
 
   // Immediately hydrate priority Words #1-2 media so screen opens fast with image + TTS!
-  if (emitEarlyReady && hydrated) {
+  if (hydrated) {
     const batch = hydrated.batches.find((b) => b.id === batchId);
     const priorityWords = batch?.activeWords.slice(0, 2) ?? [];
-    if (priorityWords.length > 0) {
+    if (!emitEarlyReady) {
+      onProgress?.({ stage: 'text', message: '나머지 단어를 준비 중입니다.', pack: hydrated });
+    } else if (priorityWords.length > 0) {
       onProgress?.({
         stage: 'priority_media',
         message: '1~2번 단어의 심상 이미지와 원어민 발음을 준비 중...',
@@ -316,38 +328,20 @@ async function generateSingleBatchProgressively(params: {
     }
   }
 
-  // Step 3: Generate remaining 3 active words in a small fast call
-  if (restLemmas.length > 0) {
-    const chunk2Prompts = buildWordDetailsChunkPrompts({
-      profile,
-      themeTitle: plan.themeTitle,
-      themeDescription: plan.themeDescription,
-      lemmas: restLemmas,
-    });
-    const chunk2 = await bundle.llm.generateStructured({
-      systemInstruction: chunk2Prompts.systemInstruction,
-      prompt: chunk2Prompts.prompt,
-      jsonSchema: WORD_DETAILS_CHUNK_JSON_SCHEMA,
-      schema: WordDetailsChunkSchema,
-      temperature: 0.5,
-    });
-
-    await appendGeneratedWordsToBatch(db, {
-      batchId,
-      languageCode: profile.languageCode,
-      words: chunk2.words,
-      status: 'active',
-      startSortOrder: firstLemmas.length,
-    });
-  }
+  await appendChunk(remaining.slice(firstCount), saved.length + firstCount);
+  onProgress?.({
+    stage: 'text',
+    message: '교체용 단어를 준비하고 있어요...',
+    pack: await getHydratedDailyPack(db, targetDate),
+  });
 
   // Step 4: Generate 2 buffer words for "이미 알고 있음" replacement
   if (plan.bufferLemmas.length > 0) {
     try {
       const bufPrompts = buildWordDetailsChunkPrompts({
         profile,
-        themeTitle: plan.themeTitle,
-        themeDescription: plan.themeDescription,
+        themeTitle,
+        themeDescription,
         lemmas: plan.bufferLemmas,
       });
       const bufChunk = await bundle.llm.generateStructured({
@@ -360,7 +354,7 @@ async function generateSingleBatchProgressively(params: {
       await appendGeneratedWordsToBatch(db, {
         batchId,
         languageCode: profile.languageCode,
-        words: bufChunk.words,
+        words: bufChunk.words.filter((word) => !seen.has(word.lemma.trim().toLowerCase())),
         status: 'buffer',
         startSortOrder: 100,
       });
@@ -381,7 +375,34 @@ async function generateSingleBatchProgressively(params: {
  * Splits LLM calls into small 2-3 word chunks so Android OkHttp3 never hits HTTP/2 stream resets,
  * and opens Word #1 in ~5-8s while the remaining words & media stream in the background.
  */
+const generations = new WeakMap<SQLiteDatabase, Map<string, Promise<HydratedDailyPack>>>();
+
 export async function runProgressivePackGeneration(
+  db: SQLiteDatabase,
+  profile: LearningProfile,
+  bundle: ActiveProviderBundle,
+  targetDate: string,
+  onProgress?: (event: PackProgressEvent) => void,
+): Promise<HydratedDailyPack> {
+  // Leaving the screen does not cancel a pack being prepared in the background.
+  const active = generations.get(db) ?? new Map<string, Promise<HydratedDailyPack>>();
+  generations.set(db, active);
+  const existing = active.get(targetDate);
+  if (existing) {
+    const pack = await existing;
+    onProgress?.({ stage: 'done', message: '학습 팩 준비 완료', pack });
+    return pack;
+  }
+  const generation = generatePack(db, profile, bundle, targetDate, onProgress);
+  active.set(targetDate, generation);
+  try {
+    return await generation;
+  } finally {
+    active.delete(targetDate);
+  }
+}
+
+async function generatePack(
   db: SQLiteDatabase,
   profile: LearningProfile,
   bundle: ActiveProviderBundle,
@@ -394,7 +415,7 @@ export async function runProgressivePackGeneration(
     targetWordCount: profile.dailyWordTarget,
   });
 
-  const totalBatches = Math.max(1, Math.ceil(profile.dailyWordTarget / 5));
+  const totalBatches = Math.max(1, Math.ceil(packRecord.targetWordCount / 5));
   let pack = await getHydratedDailyPack(db, targetDate);
   const existingThemeTitles = pack?.batches.map((b) => b.themeTitle) ?? [];
 
@@ -413,6 +434,7 @@ export async function runProgressivePackGeneration(
       bundle,
       targetDate,
       existingThemeTitles,
+      existingBatch,
       emitEarlyReady: batchIndex === 0,
       onProgress,
     });
@@ -420,6 +442,10 @@ export async function runProgressivePackGeneration(
 
   if (!pack) {
     throw new Error('Daily pack generation produced no batches.');
+  }
+
+  if (pack.batches.length < totalBatches || pack.batches.some((b) => b.activeWords.length < 5)) {
+    throw new Error('일부 단어가 아직 준비되지 않았습니다. 다시 시도해 주세요.');
   }
 
   // Sequentially hydrate remaining active words media

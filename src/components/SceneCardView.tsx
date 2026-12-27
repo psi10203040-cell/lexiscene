@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   Pressable,
   StyleSheet,
@@ -58,6 +59,8 @@ export function SceneCardView({ scene, themeTitle, autoPlay = false, onRegenerat
     audio.stopAll();
     try {
       await onRegenerate(part);
+    } catch (error) {
+      Alert.alert('장면 생성 실패', String(error));
     } finally {
       setBusyPart(null);
     }

@@ -48,3 +48,6 @@ lexiscene-backups/
 # generated native folders
 /ios
 /android
+# @generated expo skills start
+.agents/skills/expo-sqlite
+# @generated expo skills end

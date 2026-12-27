@@ -1,5 +1,6 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 import {
+  claimPendingJob,
   enqueuePendingJob,
   getHydratedSceneCardByBatchId,
   insertMediaAsset,
@@ -58,6 +59,7 @@ export async function generateSceneCardForBatch(
   batchId: number,
   bundle: ActiveProviderBundle,
   onProgress?: (ev: SceneGenerationProgress) => void,
+  queueOnFailure = true,
 ): Promise<HydratedSceneCard | null> {
   const { themeTitle, words } = await loadBatchWordsWithMemories(db, batchId);
   if (words.length === 0) return null;
@@ -182,12 +184,12 @@ export async function generateSceneCardForBatch(
     onProgress?.({ stage: 'done', message: '장면 카드가 완성되었습니다!' });
     return hydrated;
   } catch (err) {
-    // Offline resilience: queue for automatic retry once back online
+    if (!queueOnFailure) throw err;
     await enqueuePendingJob(db, 'generate_scene_card', { batchId });
     onProgress?.({
       stage: 'queued_offline',
       message:
-        '네트워크가 불안정해 장면 카드 생성을 대기 큐에 저장했습니다. 온라인 복귀 시 자동 생성됩니다.',
+        '네트워크가 불안정해 장면 카드 생성을 대기 큐에 저장했습니다. 홈에서 다시 시도할 수 있습니다.',
     });
     throw err;
   }
@@ -293,11 +295,11 @@ export async function drainPendingJobs(
   let failed = 0;
 
   for (const job of jobs) {
-    await updatePendingJob(db, job.id, 'running');
+    if (!(await claimPendingJob(db, job.id))) continue;
     try {
       const payload = JSON.parse(job.payloadJson) as { batchId?: number };
       if (job.jobType === 'generate_scene_card' && typeof payload.batchId === 'number') {
-        await generateSceneCardForBatch(db, payload.batchId, bundle);
+        await generateSceneCardForBatch(db, payload.batchId, bundle, undefined, false);
       }
       await updatePendingJob(db, job.id, 'done');
       processed += 1;

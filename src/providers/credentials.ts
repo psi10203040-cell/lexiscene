@@ -208,6 +208,31 @@ export async function clearOpenAiOAuthTokens(): Promise<void> {
   ]);
 }
 
+// Refresh is optional for local study. A network failure must not block app startup.
+async function requestRefresh(endpoint: string, body: URLSearchParams) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      scope?: string;
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export async function refreshGoogleOAuthIfNeeded(
   creds: CredentialsSnapshot,
   clientId: string,
@@ -225,19 +250,8 @@ export async function refreshGoogleOAuthIfNeeded(
     refresh_token: creds.geminiOAuthRefreshToken,
   });
 
-  const response = await fetch(GOOGLE_OAUTH_DISCOVERY.tokenEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
-
-  if (!response.ok) return creds;
-
-  const data = (await response.json()) as {
-    access_token?: string;
-    expires_in?: number;
-  };
-  if (!data.access_token) return creds;
+  const data = await requestRefresh(GOOGLE_OAUTH_DISCOVERY.tokenEndpoint, body);
+  if (!data?.access_token) return creds;
 
   await saveGoogleOAuthTokens({
     accessToken: data.access_token,
@@ -269,21 +283,8 @@ export async function refreshOpenAiOAuthIfNeeded(
     refresh_token: creds.openaiOAuthRefreshToken,
   });
 
-  const response = await fetch(tokenEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
-
-  if (!response.ok) return creds;
-
-  const data = (await response.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    scope?: string;
-  };
-  if (!data.access_token) return creds;
+  const data = await requestRefresh(tokenEndpoint, body);
+  if (!data?.access_token) return creds;
 
   await saveOpenAiOAuthTokens({
     accessToken: data.access_token,

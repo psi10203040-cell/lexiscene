@@ -3,6 +3,7 @@ import { useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   Pressable,
   StyleSheet,
@@ -22,7 +23,12 @@ const MORPHEME_TYPE_KO: Record<string, string> = {
   radical: '부수',
 };
 
+export interface FlashcardHandle {
+  saveMemory: () => Promise<void>;
+}
+
 interface Props {
+  ref?: React.Ref<FlashcardHandle>;
   word: HydratedWordCard;
   memoryEditable?: boolean;
   onSaveMemory?: (text: string) => Promise<void>;
@@ -31,6 +37,7 @@ interface Props {
 }
 
 export function WordFlashcardView({
+  ref,
   word,
   memoryEditable = true,
   onSaveMemory,
@@ -39,7 +46,10 @@ export function WordFlashcardView({
 }: Props) {
   const router = useRouter();
   const [memoryDraft, setMemoryDraft] = useState(word.memoryText);
-  const [memorySaved, setMemorySaved] = useState(false);
+  const [savedText, setSavedText] = useState<string | null>(null);
+  const memorySaved = savedText === memoryDraft;
+  const pendingSave = useRef<Promise<void> | null>(null);
+  const lastSaved = useRef(word.memoryText.trim());
   const [regenBusy, setRegenBusy] = useState(false);
   const [activeExampleId, setActiveExampleId] = useState<number | null>(null);
   const [activeExampleAudioUri, setActiveExampleAudioUri] = useState<string | null>(null);
@@ -48,45 +58,41 @@ export function WordFlashcardView({
 
   const wordAudio = useSingleAudioPlayer(word.ttsUri);
   const exampleAudio = useSingleAudioPlayer(activeExampleAudioUri);
-  const playExampleRef = useRef(exampleAudio.play);
-  playExampleRef.current = exampleAudio.play;
-
+  // The parent keys each flashcard by word ID. Wait for the selected
+  // native player to load instead of racing a fixed delay.
+  const { loaded, play } = exampleAudio;
   useEffect(() => {
-    setMemoryDraft(word.memoryText);
-    setMemorySaved(false);
-    setActiveExampleId(null);
-    setActiveExampleAudioUri(null);
-    pendingPlayUriRef.current = null;
-  }, [word.id, word.memoryText]);
-
-  // One-shot playback only when a newly selected example URI becomes active
-  useEffect(() => {
-    if (!activeExampleAudioUri || pendingPlayUriRef.current !== activeExampleAudioUri) {
+    if (!loaded || !activeExampleAudioUri || pendingPlayUriRef.current !== activeExampleAudioUri) {
       return;
     }
     pendingPlayUriRef.current = null;
-    const timer = setTimeout(() => {
-      try {
-        playExampleRef.current();
-      } catch {
-        // Ignore if native player is still loading
-      }
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [activeExampleAudioUri]);
+    play();
+  }, [activeExampleAudioUri, loaded, play]);
 
-  const handleMemoryBlur = async () => {
+  // Keyboard blur and the next button may fire in either order. Flush the
+  // latest draft before a card unmounts or the scene reads its memories.
+  const saveMemory = async () => {
     if (!onSaveMemory) return;
-    if (memoryDraft.trim() === word.memoryText.trim()) return;
-    await onSaveMemory(memoryDraft);
-    setMemorySaved(true);
+    while (pendingSave.current) await pendingSave.current;
+    if (memoryDraft.trim() === lastSaved.current) return;
+    pendingSave.current = onSaveMemory(memoryDraft);
+    try {
+      await pendingSave.current;
+      lastSaved.current = memoryDraft.trim();
+      setSavedText(memoryDraft);
+    } finally {
+      pendingSave.current = null;
+    }
   };
+  React.useImperativeHandle(ref, () => ({ saveMemory }));
 
   const handleRegenImage = async () => {
     if (!onRegenerateImage || regenBusy) return;
     setRegenBusy(true);
     try {
       await onRegenerateImage();
+    } catch (error) {
+      Alert.alert('이미지 생성 실패', String(error));
     } finally {
       setRegenBusy(false);
     }
@@ -124,6 +130,8 @@ export function WordFlashcardView({
         pendingPlayUriRef.current = uri;
         setActiveExampleAudioUri(uri);
       }
+    } catch (error) {
+      Alert.alert('예문 음성 생성 실패', String(error));
     } finally {
       setLoadingExampleId(null);
     }
@@ -137,8 +145,12 @@ export function WordFlashcardView({
           <Image source={{ uri: word.imageUri }} style={styles.image} resizeMode="cover" />
         ) : (
           <View style={styles.imagePlaceholder}>
-            <ActivityIndicator size="small" color={COLORS.primary} />
-            <Text style={styles.placeholderText}>심상 이미지 생성 중...</Text>
+            {word.mediaStatus !== 'failed' && (
+              <ActivityIndicator size="small" color={COLORS.primary} />
+            )}
+            <Text style={styles.placeholderText}>
+              {word.mediaStatus === 'failed' ? '이미지를 불러오지 못했습니다.' : '심상 이미지 생성 중...'}
+            </Text>
           </View>
         )}
         {onRegenerateImage && (
@@ -276,24 +288,16 @@ export function WordFlashcardView({
           이 단어와 떠오르는 내 경험을 짧게 적어두면(키보드 음성 받아쓰기 활용 추천), 5단어마다
           생성되는 장면 카드에 반영됩니다.
         </Text>
-        {memoryEditable ? (
-          <TextInput
-            style={styles.memoryInput}
-            value={memoryDraft}
-            onChangeText={(t) => {
-              setMemoryDraft(t);
-              setMemorySaved(false);
-            }}
-            onBlur={handleMemoryBlur}
-            placeholder="예: 작년 비 오는 날 도쿄 카페에서 친구를 기다리던 순간..."
-            placeholderTextColor={COLORS.textMuted}
-            multiline
-          />
-        ) : (
-          <Text style={styles.memoryReadonly}>
-            {word.memoryText.trim() || '(입력된 개인 경험 없음)'}
-          </Text>
-        )}
+        <TextInput
+          editable={memoryEditable}
+          style={styles.memoryInput}
+          value={memoryDraft}
+          onChangeText={setMemoryDraft}
+          onBlur={() => saveMemory().catch((error) => Alert.alert('메모 저장 실패', String(error)))}
+          placeholder="예: 작년 비 오는 날 도쿄 카페에서 친구를 기다리던 순간..."
+          placeholderTextColor={COLORS.textMuted}
+          multiline
+        />
       </View>
     </View>
   );
@@ -419,12 +423,5 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: COLORS.text,
     textAlignVertical: 'top',
-  },
-  memoryReadonly: {
-    fontSize: 14,
-    color: COLORS.textSecondary,
-    backgroundColor: COLORS.bg,
-    padding: 12,
-    borderRadius: RADIUS.md,
   },
 });
