@@ -115,13 +115,30 @@ export async function postGeminiInteraction(
   const headers = buildGeminiHeaders(auth);
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const response = await fetchImpl(GEMINI_INTERACTIONS_ENDPOINT, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    });
-
-    const rawText = await response.text();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 50_000);
+    let response: Response;
+    let rawText: string;
+    try {
+      response = await fetchImpl(GEMINI_INTERACTIONS_ENDPOINT, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      rawText = await response.text();
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new ProviderRequestError(
+          providerLabel,
+          'Gemini 응답 시간이 초과되었습니다(50초). 잠시 후 다시 시도해 주세요.',
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     // Auto-retry transient 503 (high demand) / 429 (rate limit) spikes
     if ((response.status === 503 || response.status === 429) && attempt < maxRetries) {

@@ -1,3 +1,4 @@
+import { Ionicons } from '@expo/vector-icons';
 import * as AuthSession from 'expo-auth-session';
 import * as WebBrowser from 'expo-web-browser';
 import React, { useEffect, useState } from 'react';
@@ -11,6 +12,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { ChatGptTokenGuideModal } from '@/components/ChatGptTokenGuideModal';
 import { ModelDropdown } from '@/components/ModelDropdown';
 import { useApp } from '@/context/AppContext';
 import { getDb } from '@/db/client';
@@ -115,6 +117,7 @@ export default function SettingsScreen() {
     providerConfig?.openaiOAuthClientId ?? '',
   );
   const [chatGptTokenPaste, setChatGptTokenPaste] = useState('');
+  const [tokenGuideOpen, setTokenGuideOpen] = useState(false);
   const [goalText, setGoalText] = useState(profile?.goalText ?? '');
 
   const [testing, setTesting] = useState<TestTarget | null>(null);
@@ -307,6 +310,27 @@ export default function SettingsScreen() {
   };
 
   const handleSaveKeys = async () => {
+    let importedClientId: string | undefined;
+    if (chatGptTokenPaste.trim()) {
+      try {
+        const parsed = parseChatGptTokenBundle(chatGptTokenPaste);
+        await storeOpenAiOAuthTokens({
+          accessToken: parsed.accessToken,
+          refreshToken: parsed.refreshToken,
+          expiresInSec: parsed.expiresInSec,
+          scope: parsed.scope,
+        });
+        importedClientId = parsed.clientId;
+        if (parsed.clientId) {
+          setOpenaiOAuthClientId(parsed.clientId);
+        }
+        setChatGptTokenPaste('');
+      } catch (err) {
+        Alert.alert('ChatGPT 토큰 형식 오류', err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+
     await Promise.all([
       updateSecret('geminiApiKey', geminiApiKey),
       updateSecret('openaiApiKey', openaiApiKey),
@@ -319,7 +343,7 @@ export default function SettingsScreen() {
         ttsModel: ttsModel.trim() || providerConfig.ttsModel,
         cloudflareAccountId: cloudflareAccountId.trim(),
         googleOAuthClientId: oauthClientId.trim(),
-        openaiOAuthClientId: openaiOAuthClientId.trim(),
+        openaiOAuthClientId: (importedClientId ?? openaiOAuthClientId).trim(),
       }),
     ]);
     Alert.alert('저장 완료', 'API 키와 모델 설정이 기기에 안전하게 저장되었습니다.');
@@ -568,10 +592,21 @@ export default function SettingsScreen() {
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>API 키 & ChatGPT 구독 연결 (기기 암호화 저장)</Text>
 
-        <Text style={styles.label}>1. ChatGPT 구독 토큰 가져오기 (방법 A · 추천)</Text>
+        <View style={styles.rowBetween}>
+          <Text style={[styles.label, { flex: 1 }]}>
+            1. ChatGPT 구독 토큰 가져오기 (방법 A · 추천)
+          </Text>
+          <Pressable
+            style={styles.guideBtn}
+            onPress={() => setTokenGuideOpen(true)}
+          >
+            <Ionicons name="help-circle-outline" size={15} color={COLORS.primary} />
+            <Text style={styles.guideBtnText}>발급·연동 가이드</Text>
+          </Pressable>
+        </View>
         <Text style={styles.helper}>
-          PC 터미널에서 `npm run chatgpt-login`을 1회 실행해 ChatGPT에 로그인한 뒤, 출력된 JSON
-          토큰을 아래에 붙여넣으면 Expo Go에서도 즉시 ChatGPT 구독(GPT-6)을 사용할 수 있습니다.
+          PC에서 1회 로그인해 발급받은 JSON 토큰을 붙여넣으면 Expo Go에서도 즉시 ChatGPT
+          구독(GPT-6)을 사용할 수 있습니다. 처음이라면 위 '발급·연동 가이드'를 눌러보세요.
         </Text>
         {openaiOAuthConnected && (
           <Text
@@ -838,6 +873,11 @@ export default function SettingsScreen() {
           </Pressable>
         ))}
       </View>
+
+      <ChatGptTokenGuideModal
+        visible={tokenGuideOpen}
+        onClose={() => setTokenGuideOpen(false)}
+      />
     </ScrollView>
   );
 }
@@ -936,4 +976,14 @@ const styles = StyleSheet.create({
   testResult: { fontSize: 12, lineHeight: 18 },
   okText: { color: COLORS.accent },
   errText: { color: COLORS.danger },
+  guideBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: COLORS.primarySoft,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: RADIUS.pill,
+  },
+  guideBtnText: { fontSize: 12, fontWeight: '700', color: COLORS.primary },
 });

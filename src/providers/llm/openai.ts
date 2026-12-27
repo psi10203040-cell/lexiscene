@@ -185,7 +185,7 @@ export class OpenAiLLMProvider implements LLMProvider {
       }
 
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 75_000);
+      const timeoutId = setTimeout(() => controller.abort(), 50_000);
 
       let response: Response;
       let rawText: string;
@@ -215,7 +215,7 @@ export class OpenAiLLMProvider implements LLMProvider {
         if (err instanceof Error && err.name === 'AbortError') {
           throw new ProviderRequestError(
             this.id,
-            'OpenAI 응답 시간이 초과되었습니다(75초). 더 빠른 모델(예: gpt-6-luna)로 변경하거나 다시 시도해 주세요.',
+            'OpenAI 응답 시간이 초과되었습니다(50초). 더 빠른 모델(예: gpt-6-luna)로 변경하거나 다시 시도해 주세요.',
           );
         }
         throw err;
@@ -224,8 +224,8 @@ export class OpenAiLLMProvider implements LLMProvider {
       }
 
       if (!response.ok) {
-        // If the model rejects `reasoning`, drop it and retry immediately
-        if (response.status === 400 && includeReasoning && rawText.toLowerCase().includes('reasoning')) {
+        // If a 400 occurs while `reasoning` is attached (even generic "Bad Request"), retry once without it
+        if (response.status === 400 && includeReasoning) {
           includeReasoning = false;
           continue;
         }
@@ -237,13 +237,13 @@ export class OpenAiLLMProvider implements LLMProvider {
           throw new ProviderAuthError(
             this.id,
             isOAuth
-              ? `ChatGPT OAuth 인증/권한 오류 (${response.status}): 구독 연결 상태를 확인해 주세요.`
-              : `OpenAI 인증 오류 (${response.status})`,
+              ? `ChatGPT OAuth 인증/권한 오류 [${this.model}] (${response.status}): 구독 연결 상태를 확인해 주세요.`
+              : `OpenAI 인증 오류 [${this.model}] (${response.status})`,
           );
         }
         throw new ProviderRequestError(
           this.id,
-          `OpenAI Responses 요청 실패 (${response.status}): ${rawText.slice(0, 240)}`,
+          `OpenAI Responses 요청 실패 [${this.id} / ${this.model}] (${response.status}): ${rawText.slice(0, 240)}`,
           response.status,
         );
       }

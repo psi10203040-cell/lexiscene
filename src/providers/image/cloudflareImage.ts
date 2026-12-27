@@ -82,57 +82,85 @@ export class CloudflareImageProvider implements ImageProvider {
       ? { prompt, steps: 4 }
       : { prompt, ...dimensions };
 
-    const response = await this.fetchImpl(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(bodyPayload),
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 50_000);
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(bodyPayload),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new ProviderRequestError(
+          this.id,
+          'Cloudflare 이미지 생성 시간이 초과되었습니다(50초). 잠시 후 다시 시도해 주세요.',
+        );
+      }
+      throw err;
+    }
 
     const contentType = response.headers.get('content-type') ?? '';
 
-    if (!response.ok) {
-      const errText = await response.text();
-      if (response.status === 401 || response.status === 403) {
-        throw new ProviderAuthError(
+    try {
+      if (!response.ok) {
+        const errText = await response.text();
+        if (response.status === 401 || response.status === 403) {
+          throw new ProviderAuthError(
+            this.id,
+            `Cloudflare 인증 오류 (${response.status}): Account ID와 Workers AI 토큰 권한을 확인해 주세요.`,
+          );
+        }
+        throw new ProviderRequestError(
           this.id,
-          `Cloudflare 인증 오류 (${response.status}): Account ID와 Workers AI 토큰 권한을 확인해 주세요.`,
+          `Cloudflare Workers AI 이미지 생성 실패 (${response.status}): ${errText.slice(0, 220)}`,
+          response.status,
         );
       }
-      throw new ProviderRequestError(
-        this.id,
-        `Cloudflare Workers AI 이미지 생성 실패 (${response.status}): ${errText.slice(0, 220)}`,
-        response.status,
-      );
-    }
 
-    // Some models (e.g. SDXL) return raw binary PNG/JPEG directly
-    if (contentType.startsWith('image/')) {
-      const buffer = await response.arrayBuffer();
-      return {
-        base64: arrayBufferToBase64(buffer),
-        mimeType: contentType.split(';')[0].trim(),
+      // Some models (e.g. SDXL) return raw binary PNG/JPEG directly
+      if (contentType.startsWith('image/')) {
+        const buffer = await response.arrayBuffer();
+        return {
+          base64: arrayBufferToBase64(buffer),
+          mimeType: contentType.split(';')[0].trim(),
+        };
+      }
+
+      // FLUX models return JSON envelope: { success: true, result: { image: "<base64>" } }
+      const json = (await response.json()) as {
+        success?: boolean;
+        errors?: Array<{ message?: string }>;
+        result?: { image?: string };
       };
-    }
+      const b64 = json.result?.image;
+      if (!b64) {
+        const msg = json.errors?.[0]?.message || 'Cloudflare 응답에서 result.image 데이터를 찾지 못했습니다.';
+        throw new ProviderRequestError(this.id, msg);
+      }
 
-    // FLUX models return JSON envelope: { success: true, result: { image: "<base64>" } }
-    const json = (await response.json()) as {
-      success?: boolean;
-      errors?: Array<{ message?: string }>;
-      result?: { image?: string };
-    };
-    const b64 = json.result?.image;
-    if (!b64) {
-      const msg = json.errors?.[0]?.message || 'Cloudflare 응답에서 result.image 데이터를 찾지 못했습니다.';
-      throw new ProviderRequestError(this.id, msg);
+      return {
+        base64: b64,
+        mimeType: detectImageMimeFromBase64(b64),
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw new ProviderRequestError(
+          this.id,
+          'Cloudflare 이미지 수신 시간이 초과되었습니다(50초). 잠시 후 다시 시도해 주세요.',
+        );
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
     }
-
-    return {
-      base64: b64,
-      mimeType: detectImageMimeFromBase64(b64),
-    };
   }
 
   async testConnection(): Promise<ConnectionTestResult> {

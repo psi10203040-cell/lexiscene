@@ -48,22 +48,64 @@ export interface CredentialsSnapshot {
   freesoundApiKey: string;
 }
 
+const CHUNK_SIZE = 1800;
+const CHUNK_META_PREFIX = '__chunked__:';
+
 async function safeGet(key: string): Promise<string> {
   try {
     const value = await SecureStore.getItemAsync(key);
-    return value ?? '';
+    if (!value) return '';
+    if (!value.startsWith(CHUNK_META_PREFIX)) {
+      return value;
+    }
+    const count = Number(value.slice(CHUNK_META_PREFIX.length));
+    if (!Number.isFinite(count) || count <= 0) return '';
+    const parts = await Promise.all(
+      Array.from({ length: count }, (_, idx) => SecureStore.getItemAsync(`${key}__part_${idx}`)),
+    );
+    return parts.map((p) => p ?? '').join('');
   } catch {
     return '';
   }
 }
 
+async function safeDelete(key: string): Promise<void> {
+  try {
+    const existing = await SecureStore.getItemAsync(key);
+    if (existing?.startsWith(CHUNK_META_PREFIX)) {
+      const count = Number(existing.slice(CHUNK_META_PREFIX.length));
+      if (Number.isFinite(count) && count > 0) {
+        await Promise.all(
+          Array.from({ length: count }, (_, idx) =>
+            SecureStore.deleteItemAsync(`${key}__part_${idx}`),
+          ),
+        );
+      }
+    }
+    await SecureStore.deleteItemAsync(key);
+  } catch {
+    // Ignore missing key errors
+  }
+}
+
 async function safeSet(key: string, value: string): Promise<void> {
   const trimmed = value.trim();
+  await safeDelete(key);
   if (!trimmed) {
-    await SecureStore.deleteItemAsync(key);
     return;
   }
-  await SecureStore.setItemAsync(key, trimmed);
+  if (trimmed.length <= CHUNK_SIZE) {
+    await SecureStore.setItemAsync(key, trimmed);
+    return;
+  }
+  const chunks: string[] = [];
+  for (let offset = 0; offset < trimmed.length; offset += CHUNK_SIZE) {
+    chunks.push(trimmed.slice(offset, offset + CHUNK_SIZE));
+  }
+  await Promise.all(
+    chunks.map((chunk, idx) => SecureStore.setItemAsync(`${key}__part_${idx}`, chunk)),
+  );
+  await SecureStore.setItemAsync(key, `${CHUNK_META_PREFIX}${chunks.length}`);
 }
 
 export async function loadCredentials(): Promise<CredentialsSnapshot> {
@@ -132,9 +174,9 @@ export async function saveGoogleOAuthTokens(tokens: {
 
 export async function clearGoogleOAuthTokens(): Promise<void> {
   await Promise.all([
-    SecureStore.deleteItemAsync(SECRET_KEYS.geminiOAuthAccessToken),
-    SecureStore.deleteItemAsync(SECRET_KEYS.geminiOAuthRefreshToken),
-    SecureStore.deleteItemAsync(SECRET_KEYS.geminiOAuthExpiresAt),
+    safeDelete(SECRET_KEYS.geminiOAuthAccessToken),
+    safeDelete(SECRET_KEYS.geminiOAuthRefreshToken),
+    safeDelete(SECRET_KEYS.geminiOAuthExpiresAt),
   ]);
 }
 
@@ -159,10 +201,10 @@ export async function saveOpenAiOAuthTokens(tokens: {
 
 export async function clearOpenAiOAuthTokens(): Promise<void> {
   await Promise.all([
-    SecureStore.deleteItemAsync(SECRET_KEYS.openaiOAuthAccessToken),
-    SecureStore.deleteItemAsync(SECRET_KEYS.openaiOAuthRefreshToken),
-    SecureStore.deleteItemAsync(SECRET_KEYS.openaiOAuthExpiresAt),
-    SecureStore.deleteItemAsync(SECRET_KEYS.openaiOAuthGrantedScope),
+    safeDelete(SECRET_KEYS.openaiOAuthAccessToken),
+    safeDelete(SECRET_KEYS.openaiOAuthRefreshToken),
+    safeDelete(SECRET_KEYS.openaiOAuthExpiresAt),
+    safeDelete(SECRET_KEYS.openaiOAuthGrantedScope),
   ]);
 }
 
